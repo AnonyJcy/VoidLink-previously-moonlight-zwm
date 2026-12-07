@@ -1,0 +1,126 @@
+name: VoidLink iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      recipient_certificate:
+        description: 'Optional base64 DER certificate for a private test IPA'
+        type: string
+  schedule:
+    - cron: '23 0 * * *'
+
+permissions: {}
+
+concurrency:
+  group: voidlink-integration
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/The-Fried-Fish/VoidLink-previously-moonlight-zwm.git
+  SOURCE_BRANCH: Integration
+
+jobs:
+  resolve:
+    name: Check upstream Integration
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      fork_sha: ${{ steps.source.outputs.fork_sha }}
+      build: ${{ steps.source.outputs.build }}
+    steps:
+      - name: Resolve exact commits
+        id: source
+        run: |
+          git init --bare "$RUNNER_TEMP/integration.git"
+          cd "$RUNNER_TEMP/integration.git"
+          git fetch --no-tags --filter=blob:none "$UPSTREAM" "$SOURCE_BRANCH"
+          sha="$(git rev-parse FETCH_HEAD)"
+          git fetch --no-tags --filter=blob:none "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$SOURCE_BRANCH"
+          fork_sha="$(git rev-parse FETCH_HEAD)"
+          if ! git merge-base --is-ancestor "$fork_sha" "$sha"; then
+            echo "::error::The fork's Integration branch has diverged from upstream."
+            exit 1
+          fi
+          build=true
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]] &&
+             git diff --quiet "$fork_sha" "$sha" -- . ':(exclude).github/**' ':(exclude)README*' ':(exclude)docs/**'; then
+            build=false
+          fi
+          {
+            echo "sha=$sha"
+            echo "fork_sha=$fork_sha"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream: $sha | Fork: $fork_sha | Build: $build" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Archive and verify unsigned iPhone IPA
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: macos-26
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      RECIPIENT_CERTIFICATE: ${{ inputs.recipient_certificate }}
+    steps:
+      - name: Check out build scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check out exact upstream commit and all submodules
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: The-Fried-Fish/VoidLink-previously-moonlight-zwm
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: source
+          persist-credentials: false
+          submodules: recursive
+      - name: Build and verify device IPA
+        run: bash .github/scripts/build-ipa.sh "$GITHUB_WORKSPACE/source" "$RUNNER_TEMP/dist"
+      - name: Encrypt test IPA for the supplied certificate
+        if: inputs.recipient_certificate != ''
+        run: |
+          openssl version
+          printf '%s' "$RECIPIENT_CERTIFICATE" | openssl base64 -d -A > "$RUNNER_TEMP/recipient.der"
+          openssl x509 -inform DER -in "$RUNNER_TEMP/recipient.der" -out "$RUNNER_TEMP/recipient.pem"
+          openssl cms -encrypt -binary -aes256 -in "$RUNNER_TEMP/dist/VoidLink.ipa" \
+            -outform DER -out "$RUNNER_TEMP/dist/VoidLink.ipa.cms" -recip "$RUNNER_TEMP/recipient.pem" \
+            -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+      - name: Upload encrypted test IPA
+        if: inputs.recipient_certificate != ''
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: VoidLink-private-test-IPA
+          path: ${{ runner.temp }}/dist/VoidLink.ipa.cms
+          if-no-files-found: error
+          retention-days: 3
+
+  sync:
+    name: Fast-forward the fork's Integration branch
+    needs: [resolve, build]
+    if: needs.resolve.outputs.sha != needs.resolve.outputs.fork_sha
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
+      FORK_SHA: ${{ needs.resolve.outputs.fork_sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Update the fork to the exact built commit
+        run: |
+          ref="heads/$SOURCE_BRANCH"
+          endpoint="repos/$GITHUB_REPOSITORY/git/refs/$ref"
+          current="$(gh api "$endpoint" --jq .object.sha)"
+          if [[ "$current" == "$SOURCE_SHA" ]]; then
+            exit 0
+          fi
+          if [[ "$current" != "$FORK_SHA" ]]; then
+            echo "::error::Integration moved during this build. Re-run against the new head."
+            exit 1
+          fi
+          gh api --method PATCH "$endpoint" -f sha="$SOURCE_SHA" -F force=false --jq .object.sha
