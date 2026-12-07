@@ -14,6 +14,8 @@
 
 ## GitHub Releases
 
-准备包含应用源码、子模块及依赖的对应源码和构建脚本的公开 `.tar.gz` 归档。仓库 Actions Variables 中的 `VOIDLINK_RELEASE_SOURCE_COMMIT` 是该归档对应的上游提交，`VOIDLINK_RELEASE_SOURCE_URL` 是公开 HTTPS 地址，`VOIDLINK_RELEASE_SOURCE_SHA256` 是归档的 64 位小写十六进制校验和。满足这些条件后运行工作流，即可自动创建以此上游提交为标签的 Release。Release 附 IPA、对应源码、SHA-256 校验和以及上游更新日志。
+每次构建成功都会在 [Releases](https://github.com/AnonyJcy/VoidLink-previously-moonlight-zwm/releases) 保存一份 IPA，附上游提交、更新日志、构建记录和 SHA-256。登录有仓库写入权限的 GitHub 账号即可直接下载草稿 Release 里的 `VoidLink.ipa`。
 
-当前 EasyTier 清单列出了预编译内核的定制提交 `8af252570708b9c5775588693b3f9567e82e4f32`。公开发布完整 IPA 仍需要该内核的对应源码及构建配置。验证构建可选填 `recipient_certificate`，使用 Base64 DER 格式的 RSA 加密证书接收仅可由相应私钥解密的 Actions 资产。它与 Apple 签名证书独立。
+公开发布需要包含应用源码、子模块、相关依赖和构建脚本的对应源码归档。仓库 Actions Variables 中的 `VOIDLINK_RELEASE_SOURCE_COMMIT` 是该归档对应的上游提交，`VOIDLINK_RELEASE_SOURCE_URL` 是公开 HTTPS 地址，`VOIDLINK_RELEASE_SOURCE_SHA256` 是归档的 64 位小写十六进制校验和。工作流在归档校验成功后，把它随 IPA 和校验和一并发布。
+
+当前 EasyTier 清单列出了预编译内核的定制提交 `8af252570708b9c5775588693b3f9567e82e4f32`。在找到对应源码和构建配置前，完整 IPA 会保存为草稿。Actions 在构建和上传之间使用仓库的加密密钥传递 IPA，下载到的 IPA 可直接交给 AltStore Classic 签名。

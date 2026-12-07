@@ -2,10 +2,6 @@ name: VoidLink iOS IPA
 
 on:
   workflow_dispatch:
-    inputs:
-      recipient_certificate:
-        description: 'Optional base64 DER certificate for a private test IPA'
-        type: string
   schedule:
     - cron: '23 0 * * *'
 
@@ -83,7 +79,9 @@ jobs:
       contents: read
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-      RECIPIENT_CERTIFICATE: ${{ inputs.recipient_certificate }}
+    outputs:
+      build_id: ${{ steps.transfer.outputs.build_id }}
+      ipa_sha256: ${{ steps.transfer.outputs.ipa_sha256 }}
     steps:
       - name: Check out build scripts
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -99,44 +97,26 @@ jobs:
           submodules: recursive
       - name: Build and verify device IPA
         run: bash .github/scripts/build-ipa.sh "$GITHUB_WORKSPACE/source" "$RUNNER_TEMP/dist"
-      - name: Encrypt test IPA for the supplied certificate
-        if: inputs.recipient_certificate != ''
-        run: |
-          openssl version
-          printf '%s' "$RECIPIENT_CERTIFICATE" | openssl base64 -d -A > "$RUNNER_TEMP/recipient.der"
-          openssl x509 -inform DER -in "$RUNNER_TEMP/recipient.der" -out "$RUNNER_TEMP/recipient.pem"
-          openssl cms -encrypt -binary -aes256 -in "$RUNNER_TEMP/dist/VoidLink.ipa" \
-            -outform DER -out "$RUNNER_TEMP/dist/VoidLink.ipa.cms" -recip "$RUNNER_TEMP/recipient.pem" \
-            -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
-      - name: Upload encrypted test IPA
-        if: inputs.recipient_certificate != ''
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: VoidLink-private-test-IPA
-          path: ${{ runner.temp }}/dist/VoidLink.ipa.cms
-          if-no-files-found: error
-          retention-days: 3
-      - name: Verify the corresponding source archive
-        if: needs.resolve.outputs.release == 'true'
+      - name: Encrypt the IPA for transfer to the release job
+        id: transfer
         env:
-          RELEASE_SOURCE_URL: ${{ vars.VOIDLINK_RELEASE_SOURCE_URL }}
-          RELEASE_SOURCE_SHA256: ${{ vars.VOIDLINK_RELEASE_SOURCE_SHA256 }}
+          RELEASE_CERTIFICATE: ${{ vars.VOIDLINK_DRAFT_RELEASE_CERTIFICATE }}
         run: |
+          test -n "$RELEASE_CERTIFICATE"
           cd "$RUNNER_TEMP/dist"
-          curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 \
-            --output VoidLink-source.tar.gz "$RELEASE_SOURCE_URL"
-          printf '%s  %s\n' "$RELEASE_SOURCE_SHA256" VoidLink-source.tar.gz | shasum -a 256 -c
-          tar -tzf VoidLink-source.tar.gz > /dev/null
-          shasum -a 256 VoidLink.ipa VoidLink-source.tar.gz > SHA256SUMS.txt
-      - name: Transfer verified release files
-        if: needs.resolve.outputs.release == 'true'
+          printf '%s\n' "$RELEASE_CERTIFICATE" > "$RUNNER_TEMP/release-recipient.pem"
+          openssl cms -encrypt -binary -aes256 -in VoidLink.ipa \
+            -outform DER -out VoidLink.ipa.cms -recip "$RUNNER_TEMP/release-recipient.pem" \
+            -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          {
+            echo "build_id=$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+            echo "ipa_sha256=$(shasum -a 256 VoidLink.ipa | cut -d ' ' -f 1)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Transfer release files
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: VoidLink-release
-          path: |
-            ${{ runner.temp }}/dist/VoidLink.ipa
-            ${{ runner.temp }}/dist/VoidLink-source.tar.gz
-            ${{ runner.temp }}/dist/SHA256SUMS.txt
+          name: VoidLink-release-${{ steps.transfer.outputs.build_id }}
+          path: ${{ runner.temp }}/dist/VoidLink.ipa.cms
           if-no-files-found: error
           retention-days: 3
 
@@ -167,29 +147,60 @@ jobs:
           gh api --method PATCH "$endpoint" -f sha="$SOURCE_SHA" -F force=false --jq .object.sha
 
   publish:
-    name: Publish IPA, SHA and upstream changelog
+    name: Save IPA to GitHub Releases
     needs: [resolve, build, sync]
     if: |
-      !cancelled() && needs.resolve.outputs.release == 'true' &&
-      needs.build.result == 'success' &&
+      !cancelled() && needs.build.result == 'success' &&
       (needs.sync.result == 'success' || needs.sync.result == 'skipped')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
       SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
+      PREVIOUS_SHA: ${{ needs.resolve.outputs.fork_sha }}
+      BUILD_ID: ${{ needs.build.outputs.build_id }}
+      IPA_SHA256: ${{ needs.build.outputs.ipa_sha256 }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Download verified release files
+      - name: Download encrypted release files
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: VoidLink-release
+          name: VoidLink-release-${{ needs.build.outputs.build_id }}
           path: dist
-      - name: Create or complete the release for this commit
+      - name: Decrypt and verify the IPA
+        env:
+          RELEASE_PRIVATE_KEY: ${{ secrets.VOIDLINK_DRAFT_RELEASE_KEY }}
         run: |
-          (cd dist && sha256sum -c SHA256SUMS.txt)
-          tag="integration-$SOURCE_SHA"
+          test -n "$RELEASE_PRIVATE_KEY"
+          umask 077
+          key_file="$(mktemp)"
+          trap 'rm -f "$key_file"' EXIT
+          printf '%s' "$RELEASE_PRIVATE_KEY" | openssl base64 -d -A > "$key_file"
+          openssl cms -decrypt -binary -inform DER -in dist/VoidLink.ipa.cms \
+            -inkey "$key_file" -out dist/VoidLink.ipa
+          (cd dist && printf '%s  VoidLink.ipa\n' "$IPA_SHA256" | sha256sum -c)
+      - name: Verify the corresponding source archive for public distribution
+        id: source
+        if: needs.resolve.outputs.release == 'true'
+        env:
+          RELEASE_SOURCE_URL: ${{ vars.VOIDLINK_RELEASE_SOURCE_URL }}
+          RELEASE_SOURCE_SHA256: ${{ vars.VOIDLINK_RELEASE_SOURCE_SHA256 }}
+        run: |
+          cd dist
+          if curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 120 \
+               --output VoidLink-source.tar.gz "$RELEASE_SOURCE_URL" &&
+             printf '%s  VoidLink-source.tar.gz\n' "$RELEASE_SOURCE_SHA256" | sha256sum -c &&
+             tar -tzf VoidLink-source.tar.gz > /dev/null; then
+            echo "verified=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Corresponding source verification failed. Saving the IPA as a draft release."
+          fi
+      - name: Create or complete the release for this commit
+        env:
+          PUBLISH_PUBLICLY: ${{ steps.source.outputs.verified }}
+        run: |
+          tag="integration-$SOURCE_SHA-build-$BUILD_ID"
           if gh release view "$tag" --json isDraft --jq '.isDraft == false' | grep -qx true; then
             echo "Release already published for $SOURCE_SHA." >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -197,12 +208,17 @@ jobs:
 
           git init --bare "$RUNNER_TEMP/release.git"
           git -C "$RUNNER_TEMP/release.git" fetch --no-tags --filter=blob:none "$UPSTREAM" "$SOURCE_SHA"
-          previous="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
-          previous="${previous#integration-}"
           {
             echo "Upstream Integration commit: [$SOURCE_SHA](${UPSTREAM%.git}/commit/$SOURCE_SHA)"
             echo
-            echo "Unsigned ARM64 iPhone IPA for AltStore Classic. Release assets include corresponding source and SHA-256 checksums."
+            echo "Unsigned ARM64 iPhone IPA for AltStore Classic."
+            if [[ "$PUBLISH_PUBLICLY" == true ]]; then
+              echo "Release assets include corresponding source."
+            else
+              echo "This draft is for repository users with write access. Public distribution is pending corresponding source for the bundled EasyTier build."
+            fi
+            printf '\nIPA SHA-256: `%s`\n\n' "$IPA_SHA256"
+            echo "[Actions run]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID)"
             echo
             echo "VoidLink is licensed under GPL-3.0. VoidLink by True砖家 and contributors, based on Moonlight iOS. See the bundled license and attribution."
             echo
@@ -210,11 +226,11 @@ jobs:
             echo
             echo "### Upstream changes"
             echo
-            if [[ "$previous" =~ ^[0-9a-f]{40}$ ]] &&
-               git -C "$RUNNER_TEMP/release.git" merge-base --is-ancestor "$previous" "$SOURCE_SHA"; then
-              git -C "$RUNNER_TEMP/release.git" log --format='- %h %s' "$previous..$SOURCE_SHA"
+            if [[ "$PREVIOUS_SHA" != "$SOURCE_SHA" ]] &&
+               git -C "$RUNNER_TEMP/release.git" merge-base --is-ancestor "$PREVIOUS_SHA" "$SOURCE_SHA"; then
+              git -C "$RUNNER_TEMP/release.git" log --format='- %h %s' "$PREVIOUS_SHA..$SOURCE_SHA"
               echo
-              echo "[Upstream comparison](${UPSTREAM%.git}/compare/$previous...$SOURCE_SHA)"
+              echo "[Upstream comparison](${UPSTREAM%.git}/compare/$PREVIOUS_SHA...$SOURCE_SHA)"
             else
               git -C "$RUNNER_TEMP/release.git" log -20 --format='- %h %s' "$SOURCE_SHA"
             fi
@@ -222,7 +238,16 @@ jobs:
 
           if ! gh release view "$tag" > /dev/null 2>&1; then
             gh release create "$tag" --draft --target "$SOURCE_SHA" \
-              --title "VoidLink iOS – ${SOURCE_SHA:0:12}" --notes-file "$RUNNER_TEMP/release-notes.md"
+              --title "VoidLink iOS · Build ${BUILD_ID/-/.} (${SOURCE_SHA:0:8})" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
-          gh release upload "$tag" --clobber dist/VoidLink.ipa dist/VoidLink-source.tar.gz dist/SHA256SUMS.txt
-          gh release edit "$tag" --draft=false --latest
+          files=(dist/VoidLink.ipa)
+          if [[ "$PUBLISH_PUBLICLY" == true ]]; then
+            (cd dist && sha256sum VoidLink.ipa VoidLink-source.tar.gz > SHA256SUMS.txt)
+            files+=(dist/VoidLink-source.tar.gz dist/SHA256SUMS.txt)
+          fi
+          gh release upload "$tag" --clobber "${files[@]}"
+          if [[ "$PUBLISH_PUBLICLY" == true ]]; then
+            gh release edit "$tag" --draft=false --latest
+          fi
+          gh release view "$tag" --json isDraft,url --jq '"Release: \(.url) (draft: \(.isDraft))"' >> "$GITHUB_STEP_SUMMARY"
